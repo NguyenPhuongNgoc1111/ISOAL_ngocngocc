@@ -11,15 +11,12 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
-import sys
-
-from stage_runner import SUPPORTED_ENTRIES
+from stage_runner import SUPPORTED_ENTRIES, scientific_cli
 
 
 SOURCE = Path(__file__).resolve().parents[2]
 RUNNER = Path(__file__).with_name("stage_runner.py")
-sys.path.insert(0, str(SOURCE / "experiments/transition_diagnostics"))
-from ours_no_t_matched import command_for
+IMAGE_CACHE = RUNNER.with_name("image_cache.py")
 FAMILY_CODES = {
     "validation_5pct": "ov", "mammal_insect_10pct": "mi",
     "mammal_isoal_icip_5pct": "mm", "insect_isoal_icip_5pct": "im",
@@ -91,7 +88,7 @@ def prepare(original_job, destination):
             or variant not in plan["variants"] or resources != expected
             or remote_entry.parent.parent.parent != Path(plan["snapshot_root"])):
         raise ValueError("Original job and mirrored plan disagree")
-    if original_args != command_for(plan["variants"][variant]["args"])[2:]:
+    if original_args != scientific_cli(plan["variants"][variant]["args"]):
         raise ValueError("Original job scientific arguments differ from the frozen plan")
     if plan["recorded_rounds"] != list(range(len(plan["recorded_rounds"]))):
         raise ValueError("Recorded rounds must be consecutive from R0")
@@ -108,6 +105,7 @@ def prepare(original_job, destination):
     destination.mkdir(parents=True, exist_ok=True)
     remote_destination = project / destination.relative_to(SOURCE)
     remote_runner = project / "experiments/staged_vcr/stage_runner.py"
+    remote_image_cache = remote_runner.with_name(IMAGE_CACHE.name)
     runtime_prefixes = (
         "source ", "conda activate ", "unset PYTHONNOUSERSITE",
         "export BASHRCSOURCED=", "export HF_HUB_OFFLINE=",
@@ -137,6 +135,7 @@ def prepare(original_job, destination):
                  f"cd {shlex.quote(str(project))}", *runtime_lines,
                  "if type module >/dev/null 2>&1; then module load cuda; fi",
                  f"printf '%s  %s\\n' {shlex.quote(sha256(RUNNER))} {shlex.quote(str(remote_runner))} | sha256sum --check --quiet",
+                 f"printf '%s  %s\\n' {shlex.quote(sha256(IMAGE_CACHE))} {shlex.quote(str(remote_image_cache))} | sha256sum --check --quiet",
                  "exec " + shlex.join(command), ""]
         script.write_text("\n".join(lines))
         subprocess.run(["bash", "-n", str(script)], check=True)
@@ -152,6 +151,7 @@ def prepare(original_job, destination):
                 "entry_family": remote_entry.parent.name,
                 "percent": plan["percent"], "training_seed": plan["training_seed"],
                 "runner": str(remote_runner), "runner_sha256": sha256(RUNNER),
+                "image_cache": str(remote_image_cache), "image_cache_sha256": sha256(IMAGE_CACHE),
                 "existing_vcr_cache": str(remote_control), "jobs": jobs,
                 "submission": "Not submitted. Check current checkpoints and pending_query files before creating a step chain."}
     (destination / "stage_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

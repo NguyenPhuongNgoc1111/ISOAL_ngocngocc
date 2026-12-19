@@ -32,6 +32,23 @@ SUPPORTED_ENTRIES = {
     "ours_mammal_insect_costs_5pct": ("train.py", None),
 }
 
+VALUE_ARGS = {
+    "seed", "device", "batch_size", "num_workers", "model_backbone", "optimizer",
+    "lr", "num_epochs", "output_dir", "dataset", "uncertainty", "num_rounds",
+    "budget", "cost_weak", "cost_human_weak", "transition_matrix_smoothing_alpha",
+    "transition_matrix_source", "round0_selection_seed", "ai_full_to_weak_mode",
+    "round0_full_path",
+}
+BOOLEAN_ARGS = {"no_transition_matrix", "no_vlm_labels", "no_ai_full", "resume"}
+
+
+def scientific_cli(args):
+    command = []
+    for key in sorted(VALUE_ARGS):
+        command.extend((f"--{key}", str(args[key])))
+    command.extend(f"--{key}" for key in sorted(BOOLEAN_ARGS) if args[key])
+    return command
+
 
 def sha256(path):
     digest = hashlib.sha256()
@@ -200,6 +217,8 @@ def single_gpu_trainer_source(snapshot, entry_family):
 
 
 def main():
+    from image_cache import ImageCache, dataset_hook, install_dataset_hook
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--entry", type=Path, required=True)
@@ -229,12 +248,21 @@ def main():
     source_paths = [entry.parent, snapshot / "experiments/validation_5pct",
                     snapshot / "experiments/parallel_vcr",
                     snapshot / "experiments/transition_diagnostics", snapshot]
+    dataset_source = snapshot / f"{plan['dataset']}.py"
     sys.path[:0] = [str(path) for path in source_paths]
     os.environ.update(plan["environment"])
     os.environ.update({"ROUND0_FRACTION_PLAN": str(plan_file),
                        "ROUND0_FRACTION_VARIANT": options.variant,
                        "ICIP4_PROJECT_ROOT": plan["project_root"],
                        "ICIP4_VCR_CONTROL": str(options.control.resolve())})
+    if options.dry_run:
+        dataset_hook(dataset_source, plan["dataset"])
+    else:
+        cache_dir = Path(plan["project_root"]) / "dataset/resized_image_cache"
+        install_dataset_hook(
+            dataset_source, plan["dataset"],
+            ImageCache(cache_dir, plan.get("split_plan_path"), skip_test=options.mode == "vcr"),
+        )
     sys.argv = [str(entry), "--preflight"]
     load_module("staged_preflight_entry", entry).main()
     print("STAGED_PLAN_VERIFIED", plan["dataset"], plan["percent"],
@@ -277,7 +305,6 @@ def main():
 
     os.chdir(plan["project_root"])
 
-    from ours_no_t_matched import command_for
     import run as engine
     from parallel_vcr import capture_rng
 
@@ -287,7 +314,7 @@ def main():
 
     install_main_boundary(engine, plan, options.variant, options.mode,
                           options.round, options.control)
-    sys.argv = [str(entry)] + command_for(plan["variants"][options.variant]["args"])[2:]
+    sys.argv = [str(entry)] + scientific_cli(plan["variants"][options.variant]["args"])
     try:
         load_module("staged_live_entry", entry).main()
     except StageComplete as done:
