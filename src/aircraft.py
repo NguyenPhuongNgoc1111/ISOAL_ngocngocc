@@ -1,5 +1,7 @@
 import os
+import re
 import tarfile
+import tempfile
 import requests
 import numpy as np
 import pandas as pd
@@ -81,6 +83,32 @@ def read_metadata_df(root_path, split):
         
     return pd.DataFrame(data)
 
+def normalize_label_name(label):
+    normalized = re.sub(r"[^a-z0-9]+", " ", str(label).strip().lower())
+    return " ".join(normalized.split())
+
+def map_predicted_labels(predicted_labels, label_to_idx):
+    normalized_to_idx = {
+        normalize_label_name(label): idx
+        for label, idx in label_to_idx.items()
+    }
+    mapped = []
+    for label in predicted_labels:
+        raw_label = str(label).strip()
+        class_id = label_to_idx.get(raw_label)
+        if class_id is None:
+            class_id = normalized_to_idx.get(normalize_label_name(raw_label), -1)
+        mapped.append(class_id)
+    return np.array(mapped, dtype=int)
+
+def report_vlm_label_coverage(label_name, mapped_labels):
+    available = int(np.sum(mapped_labels != -1))
+    total = len(mapped_labels)
+    print(
+        f"{label_name} coverage: {available}/{total} "
+        f"({100.0 * available / total:.2f}%), unavailable: {total - available}"
+    )
+
 def load_aircraft_train_test_as_numpy(image_size=224, use_vlm_labels=True):
     download_and_extract()
     root_path = os.path.join(DATA_DIR, "fgvc-aircraft-2013b")
@@ -125,22 +153,20 @@ def load_aircraft_train_test_as_numpy(image_size=224, use_vlm_labels=True):
 
     # --- PREDICTED WEAK LABELS ---
     predicted_weak_labels_path = "result/air_predicted_weak_labels.npy"
+    predicted_full_labels_path = "result/air_predicted_full_labels.npy"
     
     if use_vlm_labels and os.path.exists(predicted_weak_labels_path):
         print(f"Found predicted labels at: {predicted_weak_labels_path}")
         predicted_labels_str = np.load(predicted_weak_labels_path, allow_pickle=True)
         
         if len(predicted_labels_str) != len(train_df):
-            print(f"Mismatch length! Using GT instead.")
-            train_labels_weak = train_labels_weak_true.copy()
-        else:
-            train_labels_weak = []
-            for label in predicted_labels_str:
-                label = str(label).strip()
-                class_id = weak_to_idx.get(label, -1)  # -1 if the label is unknown.
-                train_labels_weak.append(class_id)
-            train_labels_weak = np.array(train_labels_weak)
-            print(f"Loaded {len(train_labels_weak)} predicted weak labels.")
+            raise ValueError(
+                "Predicted weak-label length mismatch: "
+                f"expected {len(train_df)}, got {len(predicted_labels_str)}."
+            )
+        train_labels_weak = map_predicted_labels(predicted_labels_str, weak_to_idx)
+        print(f"Loaded {len(train_labels_weak)} predicted weak labels.")
+        report_vlm_label_coverage("VLM-Weak", train_labels_weak)
     elif not use_vlm_labels:
         print("VLM weak labels disabled. Using Ground Truth as weak labels.")
         train_labels_weak = train_labels_weak_true.copy()
@@ -148,13 +174,32 @@ def load_aircraft_train_test_as_numpy(image_size=224, use_vlm_labels=True):
         print("No predicted file found. Using Ground Truth as weak labels.")
         train_labels_weak = train_labels_weak_true.copy()
 
+    if use_vlm_labels and os.path.exists(predicted_full_labels_path):
+        print(f"Found predicted full labels at: {predicted_full_labels_path}")
+        predicted_labels_str = np.load(predicted_full_labels_path, allow_pickle=True)
+
+        if len(predicted_labels_str) != len(train_df):
+            raise ValueError(
+                "Predicted full-label length mismatch: "
+                f"expected {len(train_df)}, got {len(predicted_labels_str)}."
+            )
+        train_labels_full_pred = map_predicted_labels(predicted_labels_str, full_to_idx)
+        print(f"Loaded {len(train_labels_full_pred)} predicted full labels.")
+        report_vlm_label_coverage("VLM-Full", train_labels_full_pred)
+    elif not use_vlm_labels:
+        print("VLM full labels disabled. AI-Full labels unavailable.")
+        train_labels_full_pred = np.full(len(train_df), -1, dtype=int)
+    else:
+        print("No predicted full-label file found. AI-Full labels unavailable.")
+        train_labels_full_pred = np.full(len(train_df), -1, dtype=int)
+
     # --- TEST DATA ---
     print("Loading Test Images...")
     test_images = load_images_from_df(test_df)
     test_labels_full = test_df['full_label_str'].map(full_to_idx).values
     test_labels_weak = test_df['weak_label_str'].map(weak_to_idx).values
 
-    return (train_images, train_labels_full, train_labels_weak_true, train_labels_weak, 
+    return (train_images, train_labels_full, train_labels_weak_true, train_labels_weak, train_labels_full_pred,
             test_images, test_labels_full, test_labels_weak)
 
 
@@ -173,7 +218,9 @@ def initial_aircraft(labels_full, k=3, seed=42, save_dir="result", index_filenam
 
     # 2. Otherwise, create a new balanced initial index set.
     print(f"File not found. Creating a new index ({k} images per class)...")
-    np.random.seed(seed)
+    # Keep the round-0 selection deterministic without changing NumPy's
+    # process-wide RNG state for the experiment seed.
+    rng = np.random.default_rng(seed)
     
     subset_indices = []
     unique_classes = np.unique(labels_full)  # List all classes.
@@ -184,7 +231,7 @@ def initial_aircraft(labels_full, k=3, seed=42, save_dir="result", index_filenam
         
         # Randomly choose k samples.
         if len(indices) >= k:
-            selected = np.random.choice(indices, k, replace=False)
+            selected = rng.choice(indices, k, replace=False)
         else:
             selected = indices  # Use all samples if fewer than k are available.
             
@@ -193,12 +240,23 @@ def initial_aircraft(labels_full, k=3, seed=42, save_dir="result", index_filenam
     # Merge selected class-wise indices into one array.
     final_indices = np.concatenate(subset_indices, axis=0)
     
-    # 3. Save indices.
-    np.save(index_file_path, final_indices)
+    # Each compute job can have the same process ID, so a PID-only temporary
+    # name is not unique on the shared filesystem. mkstemp creates the file
+    # with O_EXCL; os.replace then publishes only a complete .npy file.
+    temp_fd, temp_path = tempfile.mkstemp(
+        prefix=f".{index_filename}.", suffix=".tmp", dir=save_dir
+    )
+    try:
+        with os.fdopen(temp_fd, "wb") as handle:
+            np.save(handle, final_indices)
+        os.replace(temp_path, index_file_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
     print(f"Index saved to: {index_file_path}")
     
     return final_indices
 
 if __name__ == "__main__":
     download_and_extract()
-    train_images, train_labels_full, train_labels_weak_true, train_labels_weak, test_images, test_labels_full, test_labels_weak = load_aircraft_train_test_as_numpy()
+    train_images, train_labels_full, train_labels_weak_true, train_labels_weak, train_labels_full_pred, test_images, test_labels_full, test_labels_weak = load_aircraft_train_test_as_numpy()

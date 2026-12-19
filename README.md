@@ -35,9 +35,9 @@ experiments with VLM-derived weak labels and optional noisy-label correction.
 ## Main Additions
 
 - Support for CUB200 and FGVC-Aircraft.
-- Gemini/VLM weak-label generation for both datasets.
+- Gemini/VLM weak-label and full-label generation for both datasets.
 - Optional VLM weak labels through `--no_vlm_labels`.
-- Optional transition matrix and forward correction through `--no_transition_matrix`.
+- Optional AI-Weak and AI-Full transition matrices with forward correction through `--no_transition_matrix`.
 - Dataset-specific round-0 full-label seed files.
 - Additional backbones through `timm`, including ViT and ConvNeXt.
 
@@ -74,7 +74,7 @@ All commands below assume:
 cd src
 ```
 
-## Generate VLM Weak Labels
+## Generate VLM Labels
 
 Set your Gemini API key outside the source code:
 
@@ -94,6 +94,18 @@ This creates:
 result/cub_predicted_weak_labels.npy
 ```
 
+Generate full labels for CUB200:
+
+```bash
+python vlm_labeler.py --dataset cub200 --label_type full
+```
+
+This creates:
+
+```text
+result/cub_predicted_full_labels.npy
+```
+
 Generate weak labels for FGVC-Aircraft:
 
 ```bash
@@ -106,9 +118,21 @@ This creates:
 result/air_predicted_weak_labels.npy
 ```
 
-The training pipeline currently consumes predicted weak-label files. Full-label
-VLM generation is supported by `vlm_labeler.py`, but it is not used by
-`run.py` by default.
+Generate full labels for FGVC-Aircraft:
+
+```bash
+python vlm_labeler.py --dataset aircraft --label_type full
+```
+
+This creates:
+
+```text
+result/air_predicted_full_labels.npy
+```
+
+The training pipeline consumes predicted weak-label files and, when present,
+predicted full-label files. Missing predicted full-label files make the AI-Full
+action unavailable rather than falling back to clean full labels.
 
 ## Training Modes
 
@@ -130,7 +154,7 @@ python run.py \
   --output_dir result_cub_isoal/
 ```
 
-### 2. VLM weak labels without transition matrix
+### 2. VLM labels without transition matrix
 
 ```bash
 python run.py \
@@ -145,7 +169,7 @@ python run.py \
   --output_dir result_cub_vlm_noT/
 ```
 
-### 3. VLM weak labels with transition matrix
+### 3. VLM labels with transition matrices
 
 ```bash
 python run.py \
@@ -178,12 +202,35 @@ Round-0 full-label seeds and transition matrices are dataset-specific:
 ```text
 result/round0_full_cub.npy
 result/transition_matrix_round0_cub.npy
+result/transition_matrix_full_round0_cub.npy
 result/round0_full_air.npy
 result/transition_matrix_round0_air.npy
+result/transition_matrix_full_round0_air.npy
 ```
 
 Use separate `--output_dir` values for different experiments to avoid
 overwriting logs and histories.
+
+Each run also writes model checkpoints:
+
+```text
+runs/cub_tri/checkpoints/round_1_best.pt
+runs/cub_tri/checkpoints/round_2_best.pt
+...
+runs/cub_tri/checkpoints/latest.pt
+runs/cub_tri/checkpoints/best_overall.pt
+```
+
+`round_N_best.pt` stores the best validation epoch inside that active-learning
+round. `best_overall.pt` stores the round with the best validation accuracy
+across the whole run.
+
+Evaluate a saved checkpoint without retraining:
+
+```bash
+python eval_checkpoint.py \
+  --checkpoint runs/cub_tri/checkpoints/round_6_best.pt
+```
 
 ## Acknowledgement
 

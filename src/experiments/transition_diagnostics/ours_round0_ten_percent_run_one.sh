@@ -1,0 +1,17 @@
+#!/bin/bash
+set -eo pipefail
+EXPERIMENT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SRC_DIR="$(cd "$EXPERIMENT_DIR/../.." && pwd)"
+cd "$SRC_DIR"
+DATASET="${1:?Supply mammal or insect_mini}"
+VARIANT="${2:?Supply w_T or w_o_T}"
+set +u
+export BASHRCSOURCED="${BASHRCSOURCED:-0}"
+source "$HOME/miniconda3/etc/profile.d/conda.sh"
+conda activate genkai
+if type module >/dev/null 2>&1; then
+  module load cuda
+fi
+export PYTHONUNBUFFERED=1
+python experiments/transition_diagnostics/ours_round0_ten_percent.py run \
+  --dataset "$DATASET" --variant "$VARIANT"

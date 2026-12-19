@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Build deterministic Mammal manifests and extract only Mammal images.
+
+The source directory is expected to contain the official iNaturalist 2021
+``train.json``, ``val.json``, ``train.tar.gz`` and ``val.tar.gz`` files.  The
+script preserves the archive layout under the output directory::
+
+    OUTPUT/train/<category>/<image>.jpg
+    OUTPUT/val/<category>/<image>.jpg
+
+It is safe to rerun after an interrupted extraction: non-empty files already
+present are reused, while missing files are recovered by rescanning the
+corresponding archive.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import tarfile
+from typing import Any, Iterable
+
+
+TARGET_SUPERCATEGORY = "Mammals"
+EXPECTED = {
+    "train": {"images": 68_917, "species": 246},
+    "val": {"images": 2_460, "species": 246},
+}
+EXPECTED_FAMILIES = 64
+MANIFEST_FIELDS = (
+    "row_index",
+    "image_id",
+    "category_id",
+    "file_name",
+    "species_name",
+    "family_name",
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--source-root",
+        type=Path,
+        required=True,
+        help="Directory containing official iNat21 JSON and image archives.",
+    )
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        required=True,
+        help="Destination for Mammal manifests and extracted train/val images.",
+    )
+    parser.add_argument(
+        "--manifest-only",
+        action="store_true",
+        help="Build and validate manifests without scanning the image archives.",
+    )
+    return parser.parse_args()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def atomic_write_csv(path: Path, rows: Iterable[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        with temporary.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=MANIFEST_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def load_split(json_path: Path, split: str) -> list[dict[str, Any]]:
+    print(f"Loading metadata: {json_path}", flush=True)
+    with json_path.open("r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    categories = {
+        int(category["id"]): {
+            "species_name": str(category["name"]),
+            "family_name": str(category.get("family", "Unknown")),
+        }
+        for category in data["categories"]
+        if category.get("supercategory") == TARGET_SUPERCATEGORY
+    }
+    category_ids = set(categories)
+    images = {
+        int(image["id"]): str(image["file_name"])
+        for image in data["images"]
+    }
+
+    rows: list[dict[str, Any]] = []
+    seen_image_ids: set[int] = set()
+    for annotation in data["annotations"]:
+        category_id = int(annotation["category_id"])
+        if category_id not in category_ids:
+            continue
+
+        image_id = int(annotation["image_id"])
+        if image_id in seen_image_ids:
+            raise ValueError(f"Duplicate Mammal annotation for image_id={image_id}")
+        seen_image_ids.add(image_id)
+
+        taxonomy = categories[category_id]
+        rows.append(
+            {
+                "image_id": image_id,
+                "category_id": category_id,
+                "file_name": images[image_id],
+                **taxonomy,
+            }
+        )
+
+    # This reproduces mammal.py: the original annotation order is retained for
+    # ties because Python's sort is stable.
+    rows.sort(key=lambda row: (row["family_name"], row["species_name"]))
+    for row_index, row in enumerate(rows):
+        row["row_index"] = row_index
+
+    species = {row["species_name"] for row in rows}
+    families = {row["family_name"] for row in rows}
+    expected = EXPECTED[split]
+    if len(rows) != expected["images"]:
+        raise ValueError(
+            f"{split}: expected {expected['images']} Mammal images, got {len(rows)}"
+        )
+    if len(species) != expected["species"]:
+        raise ValueError(
+            f"{split}: expected {expected['species']} species, got {len(species)}"
+        )
+    if len(families) != EXPECTED_FAMILIES:
+        raise ValueError(
+            f"{split}: expected {EXPECTED_FAMILIES} families, got {len(families)}"
+        )
+
+    print(
+        f"Validated {split}: images={len(rows)}, species={len(species)}, "
+        f"families={len(families)}",
+        flush=True,
+    )
+    return rows
+
+
+def normalized_member_name(name: str) -> str:
+    while name.startswith("./"):
+        name = name[2:]
+    return name
+
+
+def safe_destination(output_root: Path, member_name: str) -> Path:
+    relative = PurePosixPath(member_name)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"Unsafe tar member path: {member_name!r}")
+    return output_root.joinpath(*relative.parts)
+
+
+def extract_split(
+    archive_path: Path,
+    output_root: Path,
+    rows: list[dict[str, Any]],
+    split: str,
+) -> None:
+    wanted = {str(row["file_name"]) for row in rows}
+    if len(wanted) != len(rows):
+        raise ValueError(f"{split}: duplicate file_name values in manifest")
+
+    missing = {
+        name
+        for name in wanted
+        if not (
+            (destination := safe_destination(output_root, name)).is_file()
+            and destination.stat().st_size > 0
+        )
+    }
+    reused = len(wanted) - len(missing)
+    print(
+        f"{split}: expected={len(wanted)}, reused={reused}, "
+        f"to_extract={len(missing)}",
+        flush=True,
+    )
+    if not missing:
+        return
+
+    extracted = 0
+    print(f"Scanning archive once: {archive_path}", flush=True)
+    with tarfile.open(archive_path, mode="r|gz") as archive:
+        for member in archive:
+            member_name = normalized_member_name(member.name)
+            if member_name not in missing or not member.isfile():
+                continue
+
+            destination = safe_destination(output_root, member_name)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = destination.with_name(
+                f"{destination.name}.tmp.{os.getpid()}"
+            )
+            source = archive.extractfile(member)
+            if source is None:
+                raise OSError(f"Could not read tar member: {member.name}")
+
+            try:
+                with source, temporary.open("wb") as target:
+                    shutil.copyfileobj(source, target, length=8 * 1024 * 1024)
+                    target.flush()
+                    os.fsync(target.fileno())
+                os.replace(temporary, destination)
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+
+            missing.remove(member_name)
+            extracted += 1
+            if extracted % 1_000 == 0 or not missing:
+                print(
+                    f"{split}: extracted={extracted}, remaining={len(missing)}",
+                    flush=True,
+                )
+
+    if missing:
+        examples = sorted(missing)[:10]
+        raise FileNotFoundError(
+            f"{split}: archive ended with {len(missing)} missing files; "
+            f"examples={examples}"
+        )
+
+
+def audit_files(
+    output_root: Path,
+    rows: list[dict[str, Any]],
+    split: str,
+) -> None:
+    missing: list[str] = []
+    empty: list[str] = []
+    for row in rows:
+        file_name = str(row["file_name"])
+        path = safe_destination(output_root, file_name)
+        if not path.is_file():
+            missing.append(file_name)
+        elif path.stat().st_size == 0:
+            empty.append(file_name)
+    if missing or empty:
+        raise FileNotFoundError(
+            f"{split}: missing={len(missing)}, empty={len(empty)}; "
+            f"missing_examples={missing[:5]}, empty_examples={empty[:5]}"
+        )
+    print(f"Audit passed for {split}: {len(rows)} non-empty files", flush=True)
+
+
+def main() -> None:
+    args = parse_args()
+    source_root = args.source_root.expanduser().resolve()
+    output_root = args.output_root.expanduser().resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    split_rows: dict[str, list[dict[str, Any]]] = {}
+    for split in ("train", "val"):
+        json_path = source_root / f"{split}.json"
+        archive_path = source_root / f"{split}.tar.gz"
+        if not json_path.is_file():
+            raise FileNotFoundError(json_path)
+        if not args.manifest_only and not archive_path.is_file():
+            raise FileNotFoundError(archive_path)
+
+        rows = load_split(json_path, split)
+        manifest_path = output_root / f"{split}_manifest.csv"
+        atomic_write_csv(manifest_path, rows)
+        print(
+            f"Manifest: {manifest_path} "
+            f"sha256={sha256_file(manifest_path)}",
+            flush=True,
+        )
+        split_rows[split] = rows
+
+    if args.manifest_only:
+        print("Manifest-only preparation completed successfully.", flush=True)
+        return
+
+    for split in ("train", "val"):
+        extract_split(
+            source_root / f"{split}.tar.gz",
+            output_root,
+            split_rows[split],
+            split,
+        )
+        audit_files(output_root, split_rows[split], split)
+
+    marker = output_root / "PREPARED.ok"
+    temporary = marker.with_name(f"{marker.name}.tmp.{os.getpid()}")
+    temporary.write_text(
+        "Mammal train/val extraction and audit completed successfully.\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, marker)
+    print(f"Preparation completed successfully: {marker}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

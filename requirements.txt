@@ -2,7 +2,7 @@ torch
 torchvision
 torchaudio
 timm
-numpy
+numpy<2
 pandas
 matplotlib
 scikit-learn
