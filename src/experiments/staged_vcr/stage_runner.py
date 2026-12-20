@@ -12,7 +12,11 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import types
+
+from selection_handoff import (SelectionHandoff, install_selection_query, read_selection,
+                               selection_query_source, use_selection_handoff, write_checkpoint)
 
 
 class StageComplete(Exception):
@@ -64,6 +68,14 @@ def replace_once(source, before, after):
     return source.replace(before, after, 1)
 
 
+def async_run_source(path):
+    source = Path(path).read_text()
+    if "CUDA_LAUNCH_BLOCKING" not in source:
+        return source
+    # Older frozen trainers forced synchronous launches at import time.
+    return replace_once(source, "os.environ['CUDA_LAUNCH_BLOCKING'] = '1'\n", "\n")
+
+
 def load_module(name, path, source=None):
     if source is None:
         spec = importlib.util.spec_from_file_location(name, path)
@@ -81,6 +93,15 @@ def load_module(name, path, source=None):
 
 def stage_path(output, round_index):
     return Path(output) / "checkpoints" / f"query_round_{round_index}.pt"
+
+
+def selection_path(output, round_index):
+    return Path(output) / "checkpoints" / f"vcr_inputs_round_{round_index}.pt"
+
+
+def handoff_identity(plan, variant, round_index, latest):
+    return {"round_index": round_index, "variant": variant, "plan_sha256": sha256(plan["plan_path"]),
+            "parent_latest_sha256": sha256(latest)}
 
 
 def verify_pending(pending, plan, variant, round_index, latest):
@@ -102,14 +123,23 @@ def verify_pending(pending, plan, variant, round_index, latest):
     return allocation
 
 
-def install_stage(engine, plan, variant, mode, round_index, control):
+def install_stage(engine, plan, variant, mode, round_index, control, selection_module=None):
     import torch
     from parallel_vcr import capture_rng, restore_rng
 
     output = Path(plan["variants"][variant]["output_dir"])
     pending_path = stage_path(output, round_index)
+    input_path = selection_path(output, round_index)
     latest = output / "checkpoints" / "latest.pt"
     original_query = engine.query
+
+    def selection_handoff():
+        from parallel_vcr import digest
+
+        if selection_module is None:
+            raise RuntimeError("The frozen one-GPU selection boundary was not installed")
+        return SelectionHandoff(mode, input_path, handoff_identity(plan, variant, round_index, latest),
+                                plan["pool_count"], capture_rng, restore_rng, digest, StageComplete)
 
     if mode == "vcr":
         if round_index == 0:
@@ -121,23 +151,9 @@ def install_stage(engine, plan, variant, mode, round_index, control):
                 raise ValueError(f"VCR stage expected R{round_index}, got R{actual_round}")
             if not latest.is_file():
                 raise FileNotFoundError("The preceding trained round has no latest.pt")
-            selected = original_query(*args, **kwargs)
-            payload = {
-                "schema_version": 1,
-                "round_index": round_index,
-                "variant": variant,
-                "plan_sha256": sha256(plan["plan_path"]),
-                "parent_latest_sha256": sha256(latest),
-                "annotation_type": selected.copy(),
-                "rng_state": capture_rng("cuda:0"),
-            }
-            pending_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = pending_path.with_suffix(".partial")
-            torch.save(payload, temporary)
-            temporary.replace(pending_path)
-            verify_pending(payload, plan, variant, round_index, latest)
-            print("STAGED_VCR_READY", round_index, pending_path, flush=True)
-            raise StageComplete("VCR and selection committed")
+            with use_selection_handoff(selection_module, selection_handoff()):
+                original_query(*args, **kwargs)
+            raise RuntimeError("VCR returned without stopping at the selection boundary")
 
         engine.query = query_stage
 
@@ -151,13 +167,29 @@ def install_stage(engine, plan, variant, mode, round_index, control):
                 raise StageComplete("Requested main-training round committed")
             if actual_round != round_index:
                 raise ValueError(f"Training stage expected R{round_index}, got R{actual_round}")
-            if not pending_path.is_file() or not latest.is_file():
-                raise FileNotFoundError("VCR selection or preceding round checkpoint is missing")
-            pending = torch.load(pending_path, map_location="cpu", weights_only=False)
-            selected = verify_pending(pending, plan, variant, round_index, latest)
-            restore_rng(pending["rng_state"], "cuda:0")
-            print("STAGED_QUERY_RESTORED", round_index, flush=True)
-            return selected.copy()
+            if not latest.is_file():
+                raise FileNotFoundError("The preceding trained round has no latest.pt")
+            if pending_path.is_file():
+                pending = torch.load(pending_path, map_location="cpu", weights_only=False)
+                selected = verify_pending(pending, plan, variant, round_index, latest)
+                restore_rng(pending["rng_state"], kwargs.get("device", "cuda:0"))
+                input_path.unlink(missing_ok=True)
+                print("STAGED_QUERY_RESTORED", round_index, flush=True)
+                return selected.copy()
+            if not input_path.is_file():
+                raise FileNotFoundError("The VCR stage has not prepared selection inputs")
+            handoff = selection_handoff()
+            started = time.monotonic()
+            with use_selection_handoff(selection_module, handoff):
+                selected = original_query(*args, **kwargs)
+            payload = dict(handoff.identity, schema_version=1, annotation_type=selected.copy(),
+                           rng_state=capture_rng(kwargs["device"]))
+            verify_pending(payload, plan, variant, round_index, latest)
+            write_checkpoint(payload, pending_path)
+            input_path.unlink(missing_ok=True)
+            print("STAGED_SELECTION_COMPLETE", round_index,
+                  f"seconds={time.monotonic() - started:.2f}", pending_path, flush=True)
+            return selected
 
         engine.query = train_stage_query
 
@@ -179,12 +211,12 @@ def install_stage(engine, plan, variant, mode, round_index, control):
     return pending_path
 
 
-def install_main_boundary(engine, plan, variant, mode, round_index, control):
+def install_main_boundary(engine, plan, variant, mode, round_index, control, selection_module=None):
     original_main = engine.main
 
     def staged_main():
         # Method entry points can replace engine.query before calling main.
-        install_stage(engine, plan, variant, mode, round_index, control)
+        install_stage(engine, plan, variant, mode, round_index, control, selection_module)
         return original_main()
 
     engine.main = staged_main
@@ -227,6 +259,8 @@ def main():
     parser.add_argument("--round", type=int, required=True)
     parser.add_argument("--control", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--serial-features", action="store_true",
+                        help="Use the original one-GPU feature extractor for comparison.")
     options = parser.parse_args()
 
     plan_file = options.plan.resolve(strict=True)
@@ -255,8 +289,14 @@ def main():
                        "ROUND0_FRACTION_VARIANT": options.variant,
                        "ICIP4_PROJECT_ROOT": plan["project_root"],
                        "ICIP4_VCR_CONTROL": str(options.control.resolve())})
+    os.environ.pop("CUDA_LAUNCH_BLOCKING", None)
+    run_path = snapshot / "run.py"
+    run_source = async_run_source(run_path)
     if options.dry_run:
         dataset_hook(dataset_source, plan["dataset"])
+        compile(run_source, str(run_path), "exec")
+        if options.mode != "round0":
+            selection_query_source(snapshot / "ISO.py")
     else:
         cache_dir = Path(plan["project_root"]) / "dataset/resized_image_cache"
         install_dataset_hook(
@@ -265,6 +305,8 @@ def main():
         )
     sys.argv = [str(entry), "--preflight"]
     load_module("staged_preflight_entry", entry).main()
+    if "run" in sys.modules or "CUDA_LAUNCH_BLOCKING" in os.environ:
+        raise RuntimeError("The preflight imported the trainer or restored CUDA launch blocking")
     print("STAGED_PLAN_VERIFIED", plan["dataset"], plan["percent"],
           plan["training_seed"], options.variant, options.mode, options.round,
           flush=True)
@@ -291,12 +333,19 @@ def main():
     if completed != options.round:
         raise ValueError(f"R{options.round} stage requires {options.round} completed rounds; found {completed}")
     if options.mode == "vcr":
-        pending_path = stage_path(plan["variants"][options.variant]["output_dir"], options.round)
+        output = Path(plan["variants"][options.variant]["output_dir"])
+        pending_path = stage_path(output, options.round)
+        input_path = selection_path(output, options.round)
+        latest = output / "checkpoints/latest.pt"
         if pending_path.is_file():
             pending = torch.load(pending_path, map_location="cpu", weights_only=False)
-            latest = Path(plan["variants"][options.variant]["output_dir"]) / "checkpoints/latest.pt"
             verify_pending(pending, plan, options.variant, options.round, latest)
             print("STAGED_VCR_ALREADY_COMPLETE", options.round, flush=True)
+            return
+        if input_path.is_file():
+            read_selection(input_path, handoff_identity(plan, options.variant, options.round, latest),
+                           plan["pool_count"])
+            print("STAGED_VCR_INPUTS_ALREADY_READY", options.round, flush=True)
             return
 
     expected_gpus = (plan["gpus"] if options.mode == "vcr" else 1)
@@ -305,15 +354,28 @@ def main():
 
     os.chdir(plan["project_root"])
 
-    import run as engine
-    from parallel_vcr import capture_rng
+    engine = load_module("run", run_path, run_source)
+    if "CUDA_LAUNCH_BLOCKING" in os.environ:
+        raise RuntimeError("The trainer restored CUDA launch blocking")
+    print("STAGED_CUDA_LAUNCH_BLOCKING=off", flush=True)
+    selection_module = None
+    if options.mode != "round0":
+        import ISO
+        if engine.query is not ISO.query:
+            raise ValueError("The frozen trainer uses a different query entry point")
+        install_selection_query(ISO)
+        engine.query = ISO.query
+        selection_module = ISO
 
-    if options.mode != "vcr":
+    if options.mode == "vcr" and not options.serial_features:
+        from parallel_features import get_norm_feat_and_prob
+        ISO.get_norm_feat_and_prob = get_norm_feat_and_prob
+    elif options.mode != "vcr":
         adapter, modified = single_gpu_trainer_source(snapshot, entry.parent.name)
         load_module("train_parallel_fraction", adapter, modified)
 
     install_main_boundary(engine, plan, options.variant, options.mode,
-                          options.round, options.control)
+                          options.round, options.control, selection_module)
     sys.argv = [str(entry)] + scientific_cli(plan["variants"][options.variant]["args"])
     try:
         load_module("staged_live_entry", entry).main()

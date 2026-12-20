@@ -17,6 +17,8 @@ from stage_runner import SUPPORTED_ENTRIES, scientific_cli
 SOURCE = Path(__file__).resolve().parents[2]
 RUNNER = Path(__file__).with_name("stage_runner.py")
 IMAGE_CACHE = RUNNER.with_name("image_cache.py")
+PARALLEL_FEATURES = RUNNER.with_name("parallel_features.py")
+SELECTION_HANDOFF = RUNNER.with_name("selection_handoff.py")
 FAMILY_CODES = {
     "validation_5pct": "ov", "mammal_insect_10pct": "mi",
     "mammal_isoal_icip_5pct": "mm", "insect_isoal_icip_5pct": "im",
@@ -106,6 +108,8 @@ def prepare(original_job, destination):
     remote_destination = project / destination.relative_to(SOURCE)
     remote_runner = project / "experiments/staged_vcr/stage_runner.py"
     remote_image_cache = remote_runner.with_name(IMAGE_CACHE.name)
+    remote_parallel_features = remote_runner.with_name(PARALLEL_FEATURES.name)
+    remote_selection_handoff = remote_runner.with_name(SELECTION_HANDOFF.name)
     runtime_prefixes = (
         "source ", "conda activate ", "unset PYTHONNOUSERSITE",
         "export BASHRCSOURCED=", "export HF_HUB_OFFLINE=",
@@ -129,13 +133,20 @@ def prepare(original_job, destination):
                    "--entry", str(remote_entry),
                    "--variant", variant, "--mode", mode, "--round", str(round_index),
                    "--control", str(remote_control)]
+        checks = [(RUNNER, remote_runner), (IMAGE_CACHE, remote_image_cache),
+                  (SELECTION_HANDOFF, remote_selection_handoff)]
+        if mode == "vcr":
+            checks.append((PARALLEL_FEATURES, remote_parallel_features))
+        verified_inputs = [
+            f"printf '%s  %s\\n' {shlex.quote(sha256(local))} {shlex.quote(str(remote))} | sha256sum --check --quiet"
+            for local, remote in checks
+        ]
         lines = ["#!/bin/bash", f"#PJM -N {stem}", f"#PJM -L rscgrp={plan['queue']}",
                  f"#PJM -L {resource}", f"#PJM -L elapse={hours:02d}:00:00",
                  "#PJM -j", f"#PJM -o {remote_log}", "", "set -eo pipefail",
                  f"cd {shlex.quote(str(project))}", *runtime_lines,
                  "if type module >/dev/null 2>&1; then module load cuda; fi",
-                 f"printf '%s  %s\\n' {shlex.quote(sha256(RUNNER))} {shlex.quote(str(remote_runner))} | sha256sum --check --quiet",
-                 f"printf '%s  %s\\n' {shlex.quote(sha256(IMAGE_CACHE))} {shlex.quote(str(remote_image_cache))} | sha256sum --check --quiet",
+                 *verified_inputs,
                  "exec " + shlex.join(command), ""]
         script.write_text("\n".join(lines))
         subprocess.run(["bash", "-n", str(script)], check=True)
@@ -152,6 +163,10 @@ def prepare(original_job, destination):
                 "percent": plan["percent"], "training_seed": plan["training_seed"],
                 "runner": str(remote_runner), "runner_sha256": sha256(RUNNER),
                 "image_cache": str(remote_image_cache), "image_cache_sha256": sha256(IMAGE_CACHE),
+                "parallel_features": str(remote_parallel_features),
+                "parallel_features_sha256": sha256(PARALLEL_FEATURES),
+                "selection_handoff": str(remote_selection_handoff),
+                "selection_handoff_sha256": sha256(SELECTION_HANDOFF),
                 "existing_vcr_cache": str(remote_control), "jobs": jobs,
                 "submission": "Not submitted. Check current checkpoints and pending_query files before creating a step chain."}
     (destination / "stage_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

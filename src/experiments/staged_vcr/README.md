@@ -24,6 +24,16 @@ methods that do not call the VCR fitter do not need this chain. The listed
 entry points have passed local script generation; the cluster handoff still
 needs a pilot run.
 
+## Feature extraction in the VCR allocation
+
+The staged VCR runner sends each original inference batch to an available
+allocated GPU and assembles the features and both heads' probabilities in
+train-pool order. It logs elapsed seconds and per-GPU sample counts as
+`VCR_FEATURE_EXTRACTION`. Auxiliary fits continue to use the existing worker
+pool. Use `--serial-features` on the VCR stage to run the original extractor.
+The local CPU comparison covers uneven batches, out-of-order completions,
+RNG state and acquisition. Actual multi-GPU throughput remains unmeasured.
+
 ## Resized image cache
 
 The staged runner caches the existing decoder's RGB arrays in
@@ -47,20 +57,22 @@ argument selects the same decoder as the staged job.
 
 ## Stage boundaries and resume
 
-One experiment has 11 stages: `R0 train`, then `R1 VCR`, `R1 train`, ...,
-`R5 VCR`, `R5 train`. A VCR stage saves
-`checkpoints/query_round_<r>.pt`, containing the annotation allocation, RNG
-state, and SHA-256 digest of the preceding `latest.pt`. The train stage checks
-these fields, restores the post-query RNG state, and uses the saved allocation.
-It does not recalculate VCR. Finished round checkpoints are verified by the
-existing recovery code. If training stops mid-round, the current training
-round restarts from its preceding round checkpoint; completed VCR work remains
-cached. If VCR stops, completed auxiliary fits remain in the existing cache.
+One experiment has 11 stages. R0 runs training on one GPU. In each later
+round, the VCR stage saves the encoder features, uncertainties, VCR scores
+and pre-selection RNG to `checkpoints/vcr_inputs_round_<r>.pt`, then releases
+its GPU allocation. The one-GPU stage validates those inputs against the
+experiment and the previous checkpoint, runs the original selection logic,
+and saves the allocation and post-selection RNG to
+`checkpoints/query_round_<r>.pt` before main training.
 
-The query stage deliberately ends after saving its handoff. Its outer adapter
-handles that stage boundary as a successful exit. The next stage has a fresh
-scheduler allocation and may wait in the queue. This is the cost of changing
-the GPU count between stages.
+If training stops after selection, the next attempt reads the saved
+allocation and restarts the current training round. Earlier versions'
+`query_round_<r>.pt` files are compatible. The intermediate feature file
+is removed after the allocation is committed. Completed auxiliary fits
+remain in the existing VCR task cache.
+
+The scheduler treats the VCR handoff as a successful exit. The one-GPU
+stage has a fresh allocation and may wait in the queue.
 
 ## Local preparation
 

@@ -27,8 +27,6 @@ from cub200 import initial_cub
 from mammal import initial_mammal
 from insect_mini import initial_insect_mini
 
-os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
-
 ROUND0_SAMPLES_PER_CLASS = 3
 
 def dataset_artifact_suffix(dataset):

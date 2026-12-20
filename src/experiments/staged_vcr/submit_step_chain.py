@@ -40,6 +40,10 @@ def validated_jobs(manifest_path, execute, first_step):
             raise ValueError("Remote stage runner differs from the reviewed script")
         if "image_cache" in manifest and sha256(manifest["image_cache"]) != manifest["image_cache_sha256"]:
             raise ValueError("Remote image cache differs from the reviewed script")
+        if "parallel_features" in manifest and sha256(manifest["parallel_features"]) != manifest["parallel_features_sha256"]:
+            raise ValueError("Remote feature extractor differs from the reviewed script")
+        if "selection_handoff" in manifest and sha256(manifest["selection_handoff"]) != manifest["selection_handoff_sha256"]:
+            raise ValueError("Remote selection handoff differs from the reviewed script")
         if sha256(manifest["plan"]) != manifest["mirrored_plan_sha256"]:
             raise ValueError("Remote scientific plan differs from the reviewed plan")
     return manifest, jobs[first_step - 1:]
